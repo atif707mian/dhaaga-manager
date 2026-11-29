@@ -1906,17 +1906,17 @@ function creditPurchaseOutstanding(purchase){
 function payableDueTotal(){
   return supplierNames().reduce((a,s)=>a + supplierPendingTotal(s), 0);
 }
-// Due-date-first: apply this party's total receipts against credit sales
-// in due-date order (overdue dates first), then sale date for ties/missing
-// due dates, so each sale ends up "clear" / "partial" / "pending".
+// Keep Party Ledger allocation in sale date and immutable entry-time order.
+function partyEntryChronology(a,b){
+  if(a.date!==b.date) return a.date<b.date?-1:1;
+  const aCreated=a.createdAt||a.updatedAt||'';
+  const bCreated=b.createdAt||b.updatedAt||'';
+  return aCreated.localeCompare(bCreated) || String(a.id||'').localeCompare(String(b.id||''));
+}
+// Apply this party's receipts against credit sales oldest-first by business
+// date and actual entry time, so same-day entries stay in the order recorded.
 function partyLedgerRows(party){
-  const sales = state.sales.filter(s=>s.party===party).slice().sort((a,b)=>{
-    const aDue = a.dueDate || '9999-12-31';
-    const bDue = b.dueDate || '9999-12-31';
-    if(aDue!==bDue) return aDue<bDue?-1:1;
-    if(a.date!==b.date) return a.date<b.date?-1:1;
-    return String(a.id||'').localeCompare(String(b.id||''));
-  });
+  const sales = state.sales.filter(s=>s.party===party).slice().sort(partyEntryChronology);
   let pool = partyReceiptsTotal(party);
   return sales.map(s=>{
     // a cash sale never draws from the pool, so a return against one only
@@ -1930,21 +1930,12 @@ function partyLedgerRows(party){
     return {sale:s, received:applied, status, effectiveTotal:total};
   });
 }
-// Returns the date each credit sale was fully covered by receipts. Payments
-// are applied in the same due-date-first order as partyLedgerRows(), while
-// retaining receipt dates so the realized holding period can be measured.
+// Returns when each credit sale was fully covered, applying receipts and
+// sales chronologically and preserving same-day entry-time order.
 function partySalePaymentDates(party){
-  const sales = state.sales.filter(s=>s.party===party && s.type==='credit').slice().sort((a,b)=>{
-    const aDue = a.dueDate || '9999-12-31';
-    const bDue = b.dueDate || '9999-12-31';
-    if(aDue!==bDue) return aDue<bDue?-1:1;
-    if(a.date!==b.date) return a.date<b.date?-1:1;
-    return String(a.id||'').localeCompare(String(b.id||''));
-  }).map(s=>({sale:s, remaining:Math.max(0, Number(s.total)-saleCreditReturnsTotal(s.id))}));
-  const receipts = state.receipts.filter(r=>r.party===party).slice().sort((a,b)=>{
-    if(a.date!==b.date) return a.date<b.date?-1:1;
-    return String(a.id||'').localeCompare(String(b.id||''));
-  });
+  const sales = state.sales.filter(s=>s.party===party && s.type==='credit').slice().sort(partyEntryChronology)
+    .map(s=>({sale:s, remaining:Math.max(0, Number(s.total)-saleCreditReturnsTotal(s.id))}));
+  const receipts = state.receipts.filter(r=>r.party===party).slice().sort(partyEntryChronology);
   const paidDates = new Map();
   let saleIndex = 0;
   for(const receipt of receipts){
@@ -1971,15 +1962,15 @@ function partySalePaymentDates(party){
 function partyCombinedStatement(party){
   const statusBySaleId = new Map(partyLedgerRows(party).map(r=>[r.sale.id, r.status]));
   const bills = state.sales.filter(s=>s.party===party).map(s=>({
-    date: s.date, type:'bill', amount: Number(s.total),
+    id: s.id, date: s.date, type:'bill', amount: Number(s.total),
     desc: `${s.item} — ${fmtQtyPlain(s.qty)} ${s.unit||'kg'} @ Rs ${fmtPlain(s.rate)}`,
     staged: !!s.staged, status: statusBySaleId.get(s.id) || (s.type==='cash'?'clear':'pending'),
-    updatedAt: s.updatedAt
+    createdAt: s.createdAt, updatedAt: s.updatedAt
   }));
   const receipts = state.receipts.filter(r=>r.party===party).map(r=>({
-    date: r.date, type:'receipt', amount: Number(r.amount),
+    id: r.id, date: r.date, type:'receipt', amount: Number(r.amount),
     desc: `Received into ${(allAccounts().find(a=>a.id===(r.account||'cash'))||{}).name||'Cash'}${r.note?' — '+r.note:''}`,
-    staged: !!r.staged, status: null, updatedAt: r.updatedAt
+    staged: !!r.staged, status: null, createdAt: r.createdAt, updatedAt: r.updatedAt
   }));
   const rows = [...bills, ...receipts].sort((a,b)=>{
     if(a.date<b.date) return -1;
@@ -5242,6 +5233,11 @@ function wireChequeEntrySection(main){
   const form = main.querySelector('.form-grid').closest('section');
   const c_direction = main.querySelector('#c_direction');
   attachCombo(main.querySelector('#c_party'), ()=> c_direction.value==='issued' ? supplierNames() : partyNames(), form);
+  attachCombo(main.querySelector('#c_bank'), ()=>{
+    // suggestions come only from bank names already stored on cheques (no hardcoded list)
+    const names = state.cheques.map(c=>c.bank||'').filter(Boolean);
+    return Array.from(new Map(names.map(name=>[name.toLocaleLowerCase(), name])).values());
+  }, form);
   function syncChequeDirection(){
     const issued = c_direction.value==='issued';
     main.querySelector('#c_party_label').textContent = issued ? 'Supplier Name' : 'Party Name';

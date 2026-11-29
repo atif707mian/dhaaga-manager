@@ -826,15 +826,18 @@ async function ensureSchema() {
     -- or edited more recently, so their relative display order was whatever
     -- Postgres happened to return (not guaranteed stable). updated_at
     -- defaults to the moment a row is created and every PATCH endpoint below
-    -- bumps it to now() — used ONLY as a same-date display tiebreaker
-    -- (newest-touched on top), never as a FIFO/allocation ordering key, so
-    -- editing an old record can't silently reshuffle which invoice is
-    -- "Pending" vs "Partially Received" for anyone.
+    -- bumps it to now() — used as a same-date display tiebreaker. Sales and
+    -- receipts also get created_at for FIFO allocation: new entries store the
+    -- real entry time and it never changes afterwards. Rows that existed before
+    -- this column have no real entry time, so their created_at is set to the
+    -- start of their business date; same-date old entries then fall back to id order.
     ALTER TABLE sales ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
     ALTER TABLE purchases ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
     ALTER TABLE cheques ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
     ALTER TABLE expenses ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
     ALTER TABLE receipts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+    ALTER TABLE sales ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ;
+    ALTER TABLE receipts ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ;
     ALTER TABLE payouts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
     ALTER TABLE supplier_payments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
     ALTER TABLE transfers ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
@@ -844,6 +847,25 @@ async function ensureSchema() {
     ALTER TABLE purchase_advances ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
     ALTER TABLE misc_income ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
   `);
+
+  // These tables enforce tenant RLS, so backfill each tenant's old rows in
+  // its own scoped transaction before installing defaults for new entries.
+  // Old rows have no real entry time, so created_at is set from the business
+  // date (start of that day). updated_at is NOT used: it changes on every edit
+  // and would reorder old entries. Entries on the same old date tie and fall
+  // back to id ordering; only entries created after this migration carry a
+  // real entry time.
+  const timestampClients = await pool.query('SELECT id FROM clients');
+  for (const { id } of timestampClients.rows) {
+    await withTenantDb(id, async (db) => {
+      await db.query('UPDATE sales SET created_at=COALESCE(date::timestamptz, now()) WHERE created_at IS NULL');
+      await db.query('UPDATE receipts SET created_at=COALESCE(date::timestamptz, now()) WHERE created_at IS NULL');
+    });
+  }
+  await pool.query(`
+    ALTER TABLE sales ALTER COLUMN created_at SET DEFAULT now();
+    ALTER TABLE receipts ALTER COLUMN created_at SET DEFAULT now();
+  `);
 }
 
 // ---------- mapping helpers: db row (snake_case) <-> frontend shape (camelCase) ----------
@@ -851,7 +873,7 @@ const mapSale = (r) => ({
   id: r.id, date: r.date, party: r.party, item: r.item, qty: r.qty, unit: r.unit, rate: r.rate,
   total: r.total, type: r.type, account: r.account_id, paid: r.paid, dueDate: r.due_date,
   creditDays: r.credit_days, profit: r.profit, partnerId: r.partner_id, partnerPercent: r.partner_percent,
-  staged: r.staged, sourcePurchaseId: r.source_purchase_id, updatedAt: r.updated_at
+  staged: r.staged, sourcePurchaseId: r.source_purchase_id, createdAt: r.created_at, updatedAt: r.updated_at
 });
 const mapPurchase = (r) => ({
   id: r.id, date: r.date, supplier: r.supplier, item: r.item, qty: r.qty, unit: r.unit,
@@ -877,7 +899,7 @@ const mapExpense = (r) => ({ id: r.id, date: r.date, desc: r.description, amount
 const mapMiscIncome = (r) => ({ id: r.id, date: r.date, desc: r.description, amount: r.amount, mode: r.mode, account: r.account_id, supplier: r.supplier, note: r.note, excludeFromProfit: r.exclude_from_profit, updatedAt: r.updated_at });
 const mapBank = (r) => ({ id: r.id, name: r.name, openingBalance: r.opening_balance, locker: r.is_locker });
 const mapStock = (r) => ({ id: r.id, name: r.name, qty: r.qty, unit: r.unit, rate: r.rate, avgCost: r.avg_cost, openingQty: r.opening_qty, openingRate: r.opening_rate });
-const mapReceipt = (r) => ({ id: r.id, date: r.date, party: r.party, amount: r.amount, account: r.account_id, note: r.note, staged: r.staged, updatedAt: r.updated_at });
+const mapReceipt = (r) => ({ id: r.id, date: r.date, party: r.party, amount: r.amount, account: r.account_id, note: r.note, staged: r.staged, createdAt: r.created_at, updatedAt: r.updated_at });
 const mapSupplierPayment = (r) => ({ id: r.id, date: r.date, supplier: r.supplier, amount: r.amount, account: r.account_id, note: r.note, staged: r.staged, fundingTransferIds: parseIdList(r.funding_transfer_ids), fundingLoanIds: parseIdList(r.funding_loan_ids), updatedAt: r.updated_at });
 const mapTransfer = (r) => ({ id: r.id, date: r.date, fromAccount: r.from_account, toAccount: r.to_account, amount: r.amount, note: r.note, fundingTransferIds: parseIdList(r.funding_transfer_ids), fundingLoanIds: parseIdList(r.funding_loan_ids), updatedAt: r.updated_at });
 const mapPersonalLoan = (r) => ({ id: r.id, date: r.date, lender: r.lender, amount: r.amount, account: r.account_id, note: r.note, updatedAt: r.updated_at });
@@ -1137,11 +1159,11 @@ async function assertFundsAvailable(db, clientId, accId, amount) {
   }
 }
 // mirrors the frontend's partyLedgerRows() pooling (party's full receipts
-// total, applied earliest-due-credit-sale-first) so a per-sale delete check
-// agrees with what the Ledger already shows for that sale.
+// total, applied oldest sale date/entry-time first) so a per-sale delete
+// check agrees with what the Ledger already shows for that sale.
 async function partySaleFifoAppliedDb(db, clientId, party, saleId) {
   const salesRes = await db.query(
-    'SELECT id, type, total, due_date FROM sales WHERE client_id=$1 AND party=$2 ORDER BY due_date ASC NULLS LAST, date ASC, id ASC',
+    'SELECT id, type, total FROM sales WHERE client_id=$1 AND party=$2 ORDER BY date ASC, created_at ASC, id ASC',
     [clientId, party]
   );
   const receiptsRes = await db.query(
@@ -1722,6 +1744,15 @@ app.post('/api/state', requireAuth, resolveActiveClient, requireClientAccess('ed
           Number(settings.chequeReminderDays) || 0, Number(settings.creditReminderDays) || 0, !!settings.setupMode]
       );
 
+      // created_at is an entry-time key (FIFO order), so keep the value already
+      // stored for every sale/receipt before the delete below. A stale browser
+      // payload without createdAt must not reset old entries to now().
+      const storedCreatedAt = new Map();
+      for (const t of ['sales', 'receipts']) {
+        const rows = (await client.query(`SELECT id, created_at FROM ${t} WHERE client_id = $1`, [cid])).rows;
+        for (const r of rows) storedCreatedAt.set(`${t}:${r.id}`, r.created_at);
+      }
+
       // children that reference partners must be replaced before partners
       for (const t of ['sales', 'purchases', 'cheques', 'investors', 'expenses', 'receipts', 'payouts', 'audit_log', 'stock', 'partners', 'bank_accounts']) {
         await client.query(`DELETE FROM ${t} WHERE client_id = $1`, [cid]);
@@ -1738,11 +1769,12 @@ app.post('/api/state', requireAuth, resolveActiveClient, requireClientAccess('ed
       }
       for (const x of b.sales || []) {
         await client.query(
-          `INSERT INTO sales (id,client_id,date,party,item,qty,unit,rate,total,type,account_id,paid,due_date,credit_days,profit,partner_id,partner_percent)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+          `INSERT INTO sales (id,client_id,date,party,item,qty,unit,rate,total,type,account_id,paid,due_date,credit_days,profit,partner_id,partner_percent,created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,COALESCE($18::timestamptz,now()))`,
           [x.id, cid, x.date, x.party, x.item, Number(x.qty) || 0, x.unit || 'kg', Number(x.rate) || 0, Number(x.total) || 0,
             x.type, x.account || 'cash', !!x.paid, x.dueDate || null, x.creditDays || null, x.profit != null ? Number(x.profit) : null,
-            x.partnerId || null, x.partnerPercent != null ? Number(x.partnerPercent) : null]
+            x.partnerId || null, x.partnerPercent != null ? Number(x.partnerPercent) : null,
+            storedCreatedAt.get(`sales:${x.id}`) || x.createdAt || null]
         );
       }
       for (const x of b.purchases || []) {
@@ -1762,7 +1794,8 @@ app.post('/api/state', requireAuth, resolveActiveClient, requireClientAccess('ed
         await client.query('INSERT INTO expenses (id,client_id,date,description,amount,account_id) VALUES ($1,$2,$3,$4,$5,$6)', [x.id, cid, x.date, x.desc, Number(x.amount) || 0, x.account || 'cash']);
       }
       for (const x of b.receipts || []) {
-        await client.query('INSERT INTO receipts (id,client_id,date,party,amount,account_id,note) VALUES ($1,$2,$3,$4,$5,$6,$7)', [x.id, cid, x.date, x.party, Number(x.amount) || 0, x.account || 'cash', x.note || null]);
+        await client.query('INSERT INTO receipts (id,client_id,date,party,amount,account_id,note,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,COALESCE($8::timestamptz,now()))', [x.id, cid, x.date, x.party, Number(x.amount) || 0, x.account || 'cash', x.note || null,
+          storedCreatedAt.get(`receipts:${x.id}`) || x.createdAt || null]);
       }
       for (const x of b.payouts || []) {
         await client.query('INSERT INTO payouts (id,client_id,date,recipient_type,recipient_id,amount,account_id,note) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [x.id, cid, x.date, x.recipientType, x.recipientId, Number(x.amount) || 0, x.account || 'cash', x.note || null]);

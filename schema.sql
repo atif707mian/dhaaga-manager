@@ -154,7 +154,8 @@ CREATE TABLE IF NOT EXISTS sales (
   credit_days INTEGER,
   profit NUMERIC(14,2),
   partner_id TEXT REFERENCES partners(id) ON DELETE SET NULL,
-  partner_percent NUMERIC(5,2)
+  partner_percent NUMERIC(5,2),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_sales_client_date ON sales(client_id, date);
 CREATE INDEX IF NOT EXISTS idx_sales_client_due ON sales(client_id, due_date) WHERE type = 'credit' AND NOT paid;
@@ -221,7 +222,8 @@ CREATE TABLE IF NOT EXISTS receipts (
   party TEXT NOT NULL,
   amount NUMERIC(14,2) NOT NULL,
   account_id TEXT NOT NULL DEFAULT 'cash',
-  note TEXT
+  note TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_receipts_client_party ON receipts(client_id, party);
 
