@@ -2150,6 +2150,12 @@ app.post('/api/purchases', ...editorAccess, async (req, res) => {
         }
       }
       const total = purchaseTotalFromInput(x.qty, x.rate, x.total);
+      // a cash purchase takes money out of the account right now, so it must
+      // be covered by what that account actually holds (cover transfers and
+      // loans from the same form were already committed above this point).
+      if (!staged && x.type === 'cash') {
+        await assertFundsAvailable(db, req.clientId, x.account || 'cash', total);
+      }
       const id = crypto.randomUUID();
       const r = await db.query(
         `INSERT INTO purchases (id,client_id,date,supplier,item,qty,unit,rate,total,type,account_id,paid,staged,funding_transfer_ids,funding_loan_ids)
@@ -2168,7 +2174,7 @@ app.post('/api/purchases', ...editorAccess, async (req, res) => {
     });
     res.json(mapPurchase(row));
   } catch (err) {
-    if (err.code === 'UNIT_MISMATCH' || err.code === 'NEGATIVE_STOCK' || err.code === 'INVALID_PURCHASE_TOTAL') return res.status(400).json({ error: err.message });
+    if (err.code === 'UNIT_MISMATCH' || err.code === 'NEGATIVE_STOCK' || err.code === 'INVALID_PURCHASE_TOTAL' || err.code === 'INSUFFICIENT_FUNDS') return res.status(400).json({ error: err.message });
     console.error('POST /api/purchases error:', err);
     res.status(500).json({ error: 'Unable to add purchase' });
   }
@@ -2218,6 +2224,22 @@ app.patch('/api/purchases/:id', ...editorAccess, async (req, res) => {
         }
       }
       const total = purchaseTotalFromInput(x.qty, x.rate, x.total);
+      // same funds rule as POST. The old version of this purchase is already
+      // reflected in the balance, so give back its own effect when it drew from
+      // the same account, then require the new amount to be covered.
+      if (!old.staged && x.type === 'cash') {
+        const account = x.account || 'cash';
+        const sameAccount = (old.account_id || 'cash') === account;
+        let refund = 0;
+        if (sameAccount && old.type === 'cash') refund = Number(old.total);
+        else if (sameAccount && old.type === 'credit' && old.paid) refund = Number(old.paid_amount != null ? old.paid_amount : old.total);
+        const balance = await computeAccountBalanceDb(db, req.clientId, account) + refund;
+        if (total > balance + 0.009) {
+          const e = new Error(`Insufficient funds: this account only has Rs ${fmtMoneyServer(balance)} available, but Rs ${fmtMoneyServer(total)} is needed.`);
+          e.code = 'INSUFFICIENT_FUNDS';
+          throw e;
+        }
+      }
       if (returnedQty > 0.001) {
         const oldRoundOff = Number(old.total) - Number(old.qty) * Number(old.rate);
         const newRoundOff = total - Number(x.qty) * Number(x.rate);
@@ -2249,7 +2271,7 @@ app.patch('/api/purchases/:id', ...editorAccess, async (req, res) => {
     if (!row) return res.status(404).json({ error: 'Purchase not found' });
     res.json(mapPurchase(row));
   } catch (err) {
-    if (err.code === 'UNIT_MISMATCH' || err.code === 'NEGATIVE_STOCK' || err.code === 'INVALID_PURCHASE_TOTAL') return res.status(400).json({ error: err.message });
+    if (err.code === 'UNIT_MISMATCH' || err.code === 'NEGATIVE_STOCK' || err.code === 'INVALID_PURCHASE_TOTAL' || err.code === 'INSUFFICIENT_FUNDS') return res.status(400).json({ error: err.message });
     console.error('PATCH /api/purchases/:id error:', err);
     res.status(500).json({ error: 'Unable to update purchase' });
   }
