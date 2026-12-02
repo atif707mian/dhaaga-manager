@@ -461,7 +461,7 @@ function weeklyTrendsHtml(){
   const salesTrend = weeks.map(w=> state.sales.filter(s=>!s.staged && s.date>=w.start && s.date<=w.end).reduce((a,s)=>a+saleNetTotal(s),0));
   const commTrend = weeks.map(w=> state.sales.filter(s=>!s.staged && s.date>=w.start && s.date<=w.end && s.partnerId && s.profit!==undefined)
     .reduce((a,s)=>a+saleCommissionAfterReturns(s), 0));
-  const topStock = state.stock.slice().sort((a,b)=> (b.qty*b.avgCost) - (a.qty*a.avgCost)).slice(0,8);
+  const topStock = state.stock.slice().sort((a,b)=> stockItemBatchValue(b.name,b.unit) - stockItemBatchValue(a.name,a.unit)).slice(0,8);
   return `
     <section class="block">
       <h2>Trends</h2>
@@ -471,7 +471,7 @@ function weeklyTrendsHtml(){
         ${trendCard('Commission (weekly)', commTrend[commTrend.length-1]||0, commTrend, '#D97706', true)}
         <div class="card trend-card"><div class="label">Stock (by item, top ${topStock.length})</div>
           <div class="value" style="font-size:16px;margin-bottom:6px;">Rs ${fmt(stockValue())}</div>
-          ${barChartSVG(topStock.map(s=>s.qty*s.avgCost), '#7C3AED')}
+          ${barChartSVG(topStock.map(s=>stockItemBatchValue(s.name,s.unit)), '#7C3AED')}
           <div class="save-note" style="margin-top:4px;">${topStock.map(s=>s.name).join(', ') || 'No stock yet'}</div></div>
       </div>
     </section>
@@ -1707,7 +1707,11 @@ function totalFunds(){ return accountBalance('cash') + state.banks.filter(b=>!b.
 // using the last purchase rate() here instead of avgCost was why the
 // Dashboard/Reports "Stock Value" tile drifted away from the Stock page's
 // own row-sum as soon as an item had more than one purchase rate.
-function stockValue(){ return state.stock.reduce((a,s)=> a + Number(s.qty)*Number(s.avgCost), 0); }
+// Stock is valued purely at purchase cost, batch by batch: each batch still
+// holding goods contributes its remaining qty × that batch's own purchase
+// rate (opening stock counts as its own batch). Profit is not involved here.
+function stockItemBatchValue(name, unit){ return saleBatchesForItem(name, unit).reduce((a,b)=> a + b.remaining*b.rate, 0); }
+function stockValue(){ return state.stock.reduce((a,s)=> a + stockItemBatchValue(s.name, s.unit), 0); }
 function totalInvestment(){ return state.investors.reduce((a,i)=> a + Number(i.amount), 0); }
 // ---------- party ledger (credit sales + receipts, FIFO allocated) ----------
 function partyNames(){
@@ -5114,8 +5118,15 @@ function renderStock(main){
       <table>
         <thead><tr><th>Yarn Type / Count</th><th>Quantity</th><th>Unit</th><th>Avg Cost</th><th>Opening Qty</th><th>Value</th>${ro?'':'<th></th>'}</tr></thead>
         <tbody>
-          ${state.stock.map(s=>`<tr><td>${s.name}</td><td>${fmtQty(s.qty)}</td><td>${s.unit}</td><td>${s.qty>0.001 ? fmtQty(s.avgCost) : '—'}</td><td>${fmtQty(s.openingQty)}</td><td>Rs ${fmt(s.qty*s.avgCost)}</td>
-          ${ro?'':`<td class="row-actions"><button class="btn danger" data-editstock="${s.id}">Edit</button></td>`}</tr>`).join('') || `<tr><td colspan="${ro?6:7}" class="empty">No stock yet</td></tr>`}
+          ${state.stock.map(s=>{
+            const batches = saleBatchesForItem(s.name, s.unit);
+            const val = batches.reduce((a,b)=> a + b.remaining*b.rate, 0);
+            const avg = s.qty>0.001 ? val/s.qty : 0;
+            const row = `<tr><td>${s.name}</td><td>${fmtQty(s.qty)}</td><td>${s.unit}</td><td>${s.qty>0.001 ? fmtQty(avg) : '—'}</td><td>${fmtQty(s.openingQty)}</td><td>Rs ${fmt(val)}</td>
+          ${ro?'':`<td class="row-actions"><button class="btn danger" data-editstock="${s.id}">Edit</button></td>`}</tr>`;
+            const sub = batches.map(b=>`<tr><td colspan="${ro?6:7}" style="padding-left:28px;font-size:12px;color:#64748b;">Batch: ${b.label} → Rs ${fmt(b.remaining*b.rate)}</td></tr>`).join('');
+            return row + sub;
+          }).join('') || `<tr><td colspan="${ro?6:7}" class="empty">No stock yet</td></tr>`}
         </tbody>
       </table>
       </div>
