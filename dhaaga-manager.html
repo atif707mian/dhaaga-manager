@@ -307,6 +307,7 @@ let isSaveInvestorId = null; // which investor the Investor Summary "Save" butto
 let ledgerParty = ''; // currently selected party on the Party Ledger tab
 let ledgerSupplier = ''; // currently selected supplier on the Party Ledger tab's Supplier view
 let ledgerView = 'buyer'; // 'buyer' or 'supplier' — which side of the Party Ledger tab is shown
+let cfFrom = '', cfTo = '', cfPeriod = 'month'; // Cash Flow (Total Funds circle) report filters
 let reportsAccount = 'cash'; // currently selected account on the Reports tab's Bank Ledger section
 const dashReveal = {other:false, investment:false, tradesummary:false}; // in-memory only: every page load/restart starts hidden
 let tsSavePeriod = 'all'; // which period the Trade Summary "Save" button captures next
@@ -6437,6 +6438,128 @@ function renderExpenses(main){
 }
 
 // ---------- REPORTS ----------
+// ---- Cash Flow report: every movement inside the Dashboard's "Total Funds"
+// circle (Cash in Hand + every non-locker bank). Sign rules mirror
+// accountBalance() line by line, so the closing figure equals totalFunds().
+function cashFlowAccounts(){
+  return [{id:'cash', name:'Cash in Hand', opening:Number(state.settings.openingCash||0)}]
+    .concat(state.banks.filter(b=>!b.locker).map(b=>({id:b.id, name:b.name, opening:Number(b.openingBalance||0)})));
+}
+function cashFlowLines(){
+  const accts = cashFlowAccounts();
+  const circle = new Set(accts.map(a=>a.id));
+  const nameOf = Object.fromEntries(accts.map(a=>[a.id, a.name]));
+  const lines = [];
+  const add = (date, dir, party, purpose, acc, amount)=>{
+    const a = acc || 'cash';
+    if(!circle.has(a) || !Number(amount)) return;
+    lines.push({date: date || '', dir, party: party || '—', purpose, account: nameOf[a], amount: Number(amount)});
+  };
+  const payoutName = (p)=>{
+    const who = state.investors.find(i=>i.id===p.recipientId) || state.partners.find(x=>x.id===p.recipientId);
+    return who ? who.name : p.recipientId;
+  };
+  state.investors.forEach(i=>{ if(!i.staged) add(i.date, 'IN', i.name, 'Investor capital', i.account, i.amount); });
+  state.personalLoans.forEach(l=>add(l.date, 'IN', l.lender, 'Personal loan received', l.account, l.amount));
+  state.sales.forEach(s=>{ if(!s.staged && s.type==='cash') add(s.date, 'IN', s.party, 'Cash sale: ' + s.item, s.account, s.total); });
+  state.receipts.forEach(r=>{ if(!r.staged) add(r.date, 'IN', r.party, 'Party payment received' + (r.note ? ' (' + r.note + ')' : ''), r.account, r.amount); });
+  state.purchaseReturns.forEach(r=>{ if(r.settlement==='refund') add(r.date, 'IN', 'Supplier (purchase return)', 'Purchase return refund', r.account, r.total); });
+  state.miscIncome.forEach(m=>{ if(m.mode==='cash') add(m.date, 'IN', m.supplier || 'Misc income', m.desc, m.account, m.amount); });
+  state.purchases.forEach(p=>{
+    if(p.staged) return;
+    if(p.type==='cash') add(p.date, 'OUT', p.supplier, 'Purchase (cash): ' + p.item, p.account, p.total);
+    else if(p.type==='credit' && p.paid) add(p.date, 'OUT', p.supplier, 'Purchase (credit, paid): ' + p.item, p.account, p.paidAmount!=null ? p.paidAmount : p.total);
+  });
+  state.supplierPayments.forEach(p=>{ if(!p.staged) add(p.date, 'OUT', p.supplier, 'Supplier payment', p.account, p.amount); });
+  state.purchaseAdvances.forEach(a=>add(a.date, 'OUT', a.supplier, 'Purchase advance to supplier', a.account, a.amount));
+  state.expenses.forEach(e=>add(e.date, 'OUT', '—', 'Expense: ' + e.desc, e.account, e.amount));
+  state.payouts.forEach(p=>add(p.date, 'OUT', payoutName(p), 'Payout to ' + p.recipientType + (p.note ? ' (' + p.note + ')' : ''), p.account, p.amount));
+  state.salesReturns.forEach(r=>{ if(r.settlement==='refund') add(r.date, 'OUT', 'Buyer (sales return)', 'Sales return refund', r.account, r.total); });
+  state.transfers.forEach(t=>{
+    const fromIn = circle.has(t.fromAccount), toIn = circle.has(t.toAccount);
+    if(fromIn && !toIn) add(t.date, 'OUT', 'Transfer out', 'Transfer to locker/other account', t.fromAccount, t.amount);
+    if(!fromIn && toIn) add(t.date, 'IN', 'Transfer in', 'Transfer from locker/other account', t.toAccount, t.amount);
+    if(fromIn && toIn){
+      add(t.date, 'OUT', 'Internal transfer', 'To ' + nameOf[t.toAccount], t.fromAccount, t.amount);
+      add(t.date, 'IN', 'Internal transfer', 'From ' + nameOf[t.fromAccount], t.toAccount, t.amount);
+    }
+  });
+  return lines.sort((a,b)=>a.date.localeCompare(b.date) || a.dir.localeCompare(b.dir));
+}
+function cfBucketKey(date, period){
+  if(period==='day') return date;
+  if(period==='month') return date.slice(0,7);
+  const d = new Date(date + 'T00:00:00');
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); // Monday of that week
+  return 'Week of ' + toDateInputStr(d);
+}
+function cashFlowSectionHtml(){
+  const all = cashFlowLines();
+  const accts = cashFlowAccounts();
+  const openingAll = accts.reduce((t,a)=>t+a.opening, 0);
+  const from = cfFrom || '', to = cfTo || '';
+  const inRange = all.filter(l=>(!from || l.date >= from) && (!to || l.date <= to));
+  const before = from ? all.filter(l=>l.date < from) : [];
+  const net = (arr)=>arr.reduce((t,l)=>t + (l.dir==='IN' ? l.amount : -l.amount), 0);
+  const openingRange = openingAll + net(before);
+  const sumDir = (arr, dir)=>arr.filter(l=>l.dir===dir).reduce((t,l)=>t + l.amount, 0);
+  const tIn = sumDir(inRange, 'IN'), tOut = sumDir(inRange, 'OUT');
+  const closing = openingRange + tIn - tOut;
+  const closingAll = openingAll + net(all);
+  const dashboard = totalFunds();
+  const groupBy = (dir, key)=>{
+    const m = new Map();
+    inRange.filter(l=>l.dir===dir).forEach(l=>m.set(l[key], (m.get(l[key])||0) + l.amount));
+    return [...m.entries()].sort((a,b)=>b[1]-a[1]);
+  };
+  const buckets = new Map();
+  inRange.forEach(l=>{
+    const k = cfBucketKey(l.date, cfPeriod);
+    if(!buckets.has(k)) buckets.set(k, {IN:0, OUT:0});
+    buckets.get(k)[l.dir] += l.amount;
+  });
+  let run = openingRange;
+  const bucketRows = [...buckets.entries()].sort((a,b)=>a[0].localeCompare(b[0])).map(([k,v])=>{
+    const open = run; run += v.IN - v.OUT;
+    return `<tr><td>${escapeHtml(k)}</td><td>Rs ${fmt(open)}</td><td>Rs ${fmt(v.IN)}</td><td>Rs ${fmt(v.OUT)}</td><td>Rs ${fmt(run)}</td></tr>`;
+  }).join('') || '<tr><td colspan="5" class="empty">No movements in this range</td></tr>';
+  const rowsFor = (arr)=>arr.map(([k,v])=>`<tr><td>${escapeHtml(k)}</td><td>Rs ${fmt(v)}</td></tr>`).join('') || '<tr><td colspan="2" class="empty">None</td></tr>';
+  let lb = openingRange;
+  const ledgerRows = inRange.map(l=>{
+    lb += l.dir==='IN' ? l.amount : -l.amount;
+    const col = l.dir==='IN' ? '#15803d' : '#c0392b';
+    return `<tr><td>${fmtDate(l.date)}</td><td style="color:${col};">${l.dir}</td><td>${escapeHtml(l.party)}</td><td>${escapeHtml(l.purpose)}</td><td>${escapeHtml(l.account)}</td><td style="color:${col};">Rs ${fmt(l.amount)}</td><td>Rs ${fmt(lb)}</td></tr>`;
+  }).join('') || '<tr><td colspan="7" class="empty">No movements in this range</td></tr>';
+  const sel = (v, label)=>`<option value="${v}" ${cfPeriod===v?'selected':''}>${label}</option>`;
+  return `
+    <section class="block" id="cash_flow">
+      <h2>Cash Flow: Total Funds Circle</h2>
+      <div class="save-note" style="margin-bottom:12px;">Covers Cash in Hand plus every non-locker bank, the same accounts as the Dashboard's Total Funds. With no date range, the closing figure equals the Dashboard figure.</div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-bottom:12px;">
+        <div><label>From</label><input type="date" id="cf_from" value="${from}"></div>
+        <div><label>To</label><input type="date" id="cf_to" value="${to}"></div>
+        <div><label>Group by</label><select id="cf_period">${sel('day','Daily')}${sel('week','Weekly')}${sel('month','Monthly')}</select></div>
+        <button class="btn" id="cf_apply">Apply</button>
+        <button class="btn" id="cf_clear">Show all</button>
+      </div>
+      <div class="cards">
+        <div class="card"><div class="label">Opening (for this range)</div><div class="value">Rs ${fmt(openingRange)}</div></div>
+        <div class="card"><div class="label">Total IN</div><div class="value">Rs ${fmt(tIn)}</div></div>
+        <div class="card"><div class="label">Total OUT</div><div class="value">Rs ${fmt(tOut)}</div></div>
+        <div class="card"><div class="label">Closing (computed)</div><div class="value">Rs ${fmt(closing)}</div></div>
+        <div class="card"><div class="label">Dashboard Total Funds</div><div class="value">Rs ${fmt(dashboard)}</div></div>
+        <div class="card ${Math.abs(closingAll-dashboard)<1?'':'warn'}"><div class="label">Difference (all time)</div><div class="value">Rs ${fmt(closingAll-dashboard)}</div></div>
+      </div>
+      <h3>Balance flow by period</h3>
+      <table><thead><tr><th>Period</th><th>Opening</th><th>IN</th><th>OUT</th><th>Closing</th></tr></thead><tbody>${bucketRows}</tbody></table>
+      <h3>Money IN by party / source</h3>
+      <table><thead><tr><th>Party / source</th><th>Amount</th></tr></thead><tbody>${rowsFor(groupBy('IN','party'))}</tbody></table>
+      <h3>Money OUT by purpose</h3>
+      <table><thead><tr><th>Purpose</th><th>Amount</th></tr></thead><tbody>${rowsFor(groupBy('OUT','purpose'))}</tbody></table>
+      <h3>Full ledger (date-wise, running balance)</h3>
+      <table><thead><tr><th>Date</th><th>Dir</th><th>Party / source</th><th>Purpose</th><th>Account</th><th>Amount</th><th>Balance</th></tr></thead><tbody>${ledgerRows}</tbody></table>
+    </section>`;
+}
 function renderReports(main){
   const ym = todayStr().slice(0,7);
   const monthSales = state.sales.filter(s=>!s.staged && s.date && s.date.startsWith(ym));
@@ -6765,6 +6888,15 @@ function renderReports(main){
   main.querySelector('#view_edit').onclick = ()=>{ auditView='edit'; render(); };
   main.querySelector('#view_delete').onclick = ()=>{ auditView='delete'; render(); };
   main.querySelector('#rep_account').onchange = (e)=>{ reportsAccount = e.target.value; render(); };
+  main.insertAdjacentHTML('beforeend', cashFlowSectionHtml());
+  main.querySelector('#cf_apply').onclick = ()=>{
+    cfFrom = main.querySelector('#cf_from').value;
+    cfTo = main.querySelector('#cf_to').value;
+    cfPeriod = main.querySelector('#cf_period').value;
+    render();
+  };
+  main.querySelector('#cf_clear').onclick = ()=>{ cfFrom = ''; cfTo = ''; render(); };
+  main.querySelector('#cf_period').onchange = (e)=>{ cfPeriod = e.target.value; render(); };
   main.querySelector('#rr_party').onchange = (e)=>{ receivingReportParty = e.target.value; render(); };
   if(main.querySelector('#rr_period_week')){
     main.querySelector('#rr_period_week').onclick = ()=>{ receivingReportPeriod = 'week'; render(); };
