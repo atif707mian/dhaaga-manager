@@ -1775,6 +1775,12 @@ function purchaseCreditReturnsTotal(purchaseId){
 function pendingPurchaseAdvancesTotal(){
   return state.purchaseAdvances.filter(a=>a.status==='open').reduce((a,v)=>a+Number(v.amount),0);
 }
+// Money already deducted from Cash/Bank by a completed Supplier Advance that its
+// purchase did not use up (the leftover). It is held for that supplier's next
+// purchase, so it is shown on its own Dashboard box and is NOT added to Total Funds.
+function remainingHoldForPurchaseTotal(){
+  return supplierNames().reduce((a,s)=>a+supplierAdvanceExcessTotal(s),0);
+}
 function purchaseAdvanceAppliedFor(purchaseId){
   const adv = state.purchaseAdvances.find(a=>a.status==='completed' && a.purchaseId===purchaseId);
   return adv ? Number(adv.amount) : 0;
@@ -3476,6 +3482,7 @@ function renderDashboard(main){
       ${amountCardGrouped('Personal Loans Outstanding', totalPersonalLoansOutstanding(), true, hideOther)}
       ${amountCardGrouped('Cheques Pending', chequesPendingTotal(), true, hideOther)}
       ${amountCardGrouped('Purchases on Hold (Supplier Advances)', pendingPurchaseAdvancesTotal(), true, hideOther)}
+      ${amountCardGrouped('Remaining Hold for Purchase', remainingHoldForPurchaseTotal(), true, hideOther)}
       ${amountCard('Total Investment', totalInvestment(), 'dash_investment', false, hideInvestment)}
       ${amountCard('Trade Summary (Total Profit)', tradeSummaryProfit(), 'dash_tradesummary', false, !dashReveal.tradesummary)}
     </div>
@@ -6525,11 +6532,14 @@ function cashFlowSectionHtml(){
   }).join('') || '<tr><td colspan="5" class="empty">No movements in this range</td></tr>';
   const rowsFor = (arr)=>arr.map(([k,v])=>`<tr><td>${escapeHtml(k)}</td><td>Rs ${fmt(v)}</td></tr>`).join('') || '<tr><td colspan="2" class="empty">None</td></tr>';
   let lb = openingRange;
-  const ledgerRows = inRange.map(l=>{
+  // Running balance is computed chronologically (oldest first); the Newest/Oldest
+  // toggle only changes the display order of the already-computed rows.
+  const ledgerRowsAsc = inRange.map(l=>{
     lb += l.dir==='IN' ? l.amount : -l.amount;
     const col = l.dir==='IN' ? '#15803d' : '#c0392b';
     return `<tr><td>${fmtDate(l.date)}</td><td style="color:${col};">${l.dir}</td><td>${escapeHtml(l.party)}</td><td>${escapeHtml(l.purpose)}</td><td>${escapeHtml(l.account)}</td><td style="color:${col};">Rs ${fmt(l.amount)}</td><td>Rs ${fmt(lb)}</td></tr>`;
-  }).join('') || '<tr><td colspan="7" class="empty">No movements in this range</td></tr>';
+  });
+  const ledgerRows = applySortDir(ledgerRowsAsc.slice().reverse(),'fullLedger').join('') || '<tr><td colspan="7" class="empty">No movements in this range</td></tr>';
   const sel = (v, label)=>`<option value="${v}" ${cfPeriod===v?'selected':''}>${label}</option>`;
   return `
     <section class="block" id="cash_flow">
@@ -6556,6 +6566,7 @@ function cashFlowSectionHtml(){
       <table><thead><tr><th>Party / source</th><th>Amount</th></tr></thead><tbody>${rowsFor(groupBy('IN','party'))}</tbody></table>
       <h3>Money OUT by purpose</h3>
       <table><thead><tr><th>Purpose</th><th>Amount</th></tr></thead><tbody>${rowsFor(groupBy('OUT','purpose'))}</tbody></table>
+      ${sortToggleHtml('fullLedger')}
       <h3>Full ledger (date-wise, running balance)</h3>
       <table><thead><tr><th>Date</th><th>Dir</th><th>Party / source</th><th>Purpose</th><th>Account</th><th>Amount</th><th>Balance</th></tr></thead><tbody>${ledgerRows}</tbody></table>
     </section>`;
