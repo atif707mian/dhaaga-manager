@@ -710,7 +710,7 @@ function completeAdvanceModal({advance}){
       <div class="form-grid" style="margin-bottom:0;">
         <div><label>Yarn Type / Count</label><input id="cam_item" placeholder="e.g. 30s Acrylic / Grey"></div>
         <div><label>Quantity</label><input type="number" id="cam_qty"></div>
-        <div><label>Unit</label><select id="cam_unit"><option value="bags">Bags</option><option value="kg">KG</option></select></div>
+        <div><label>Unit</label><select id="cam_unit"><option value="bags">Bags</option><option value="kg">KG</option><option value="lbs">LBS</option></select></div>
         <div><label>Rate per Unit</label><input type="number" id="cam_rate"></div>
       </div>
       <div class="settings-note" id="cam_preview" style="margin:10px 0;">Advance already issued: Rs ${fmtPlain(advance.amount)}</div>
@@ -1134,6 +1134,10 @@ function enableEnterNav(container, addBtnSelector){
         while(fields[nextIdx] && (fields[nextIdx].disabled || fields[nextIdx].offsetParent===null)) nextIdx++;
         const next = fields[nextIdx];
         if(next){ next.focus(); if(next.select) next.select(); }
+        // last visible field: Enter on a chosen cover account saves the entry.
+        // The add handler re-checks the shortfall itself, so if the total is
+        // still not covered it shows its own message instead of saving.
+        else if(addBtnSelector){ const b = container.querySelector(addBtnSelector); if(b) b.click(); }
       });
       el.addEventListener('change', ()=>{
         if(!el.value) return;
@@ -3391,6 +3395,50 @@ window.addEventListener('resize', () => {
   clearTimeout(fitSidebarNavResizeTimer);
   fitSidebarNavResizeTimer = setTimeout(fitSidebarNav, 120);
 });
+// ---------- UNSAVED FORM DRAFTS ----------
+// Values typed into a "New ... Entry" form are kept (per client + tab) so they
+// survive switching to another tab/form and coming back. A draft is cleared
+// when its entry is saved, or when Escape is pressed (with no dialog open).
+// In-memory only: a page reload still starts fresh.
+const formDrafts = {};
+function draftKey(){ return (session && session.activeClientId) + '|' + activeTab; }
+function isEditingForm(main){ const h = main.querySelector('h2'); return !!(h && /^Edit\b/.test(h.textContent.trim())); }
+function clearFormDraft(){ delete formDrafts[draftKey()]; }
+function captureFormDraft(e){
+  const el = e.target;
+  if(!(el instanceof HTMLElement) || !el.id || !el.closest('.form-grid, .weight-conv')) return;
+  const main = document.getElementById('main');
+  if(!main || !main.contains(el) || isEditingForm(main)) return;
+  (formDrafts[draftKey()] ||= {})[el.id] = el.value;
+}
+function restoreFormDraft(main){
+  const d = formDrafts[draftKey()];
+  if(!d || isEditingForm(main)) return;
+  Object.entries(d).forEach(([id, v])=>{
+    const el = main.querySelector('#'+CSS.escape(id));
+    if(!el || el.disabled) return;
+    if(el.tagName==='SELECT' && !Array.from(el.options).some(o=>o.value===v)) return;
+    el.value = v;
+    el.dispatchEvent(new Event('input', {bubbles:true}));
+    el.dispatchEvent(new Event('change', {bubbles:true}));
+  });
+  // restoring fires change events, which some fields use to jump focus —
+  // drop focus so the restore doesn't move the cursor somewhere unexpected
+  if(document.activeElement && main.contains(document.activeElement)) document.activeElement.blur();
+}
+document.addEventListener('input', captureFormDraft);
+document.addEventListener('change', captureFormDraft);
+document.addEventListener('keydown', e=>{
+  if(e.key!=='Escape') return;
+  if(document.getElementById('modalRoot')?.innerHTML) return; // a dialog owns Escape
+  if(!session) return;
+  const prefix = session.activeClientId + '|';
+  const hadDrafts = Object.keys(formDrafts).some(k=>k.startsWith(prefix));
+  if(!hadDrafts) return;
+  Object.keys(formDrafts).forEach(k=>{ if(k.startsWith(prefix)) delete formDrafts[k]; });
+  render();
+});
+
 let lastRenderedTab = null; // tracks tab CHANGES specifically, so scroll only resets when you actually navigate — not on every re-render triggered by a form edit, save, etc. within the same tab
 function render(){
   if(!loaded || !session) return;
@@ -3404,6 +3452,7 @@ function render(){
     ledger:renderLedger, stock:renderStock, cheques:renderCheques, investors:renderInvestors, partners:renderPartners,
     loans:renderPersonalLoans, expenses:renderExpenses, reports:renderReports, settings:renderSettings }[activeTab];
   fn(main);
+  restoreFormDraft(main);
   main.querySelectorAll('[data-sorttoggle]').forEach(b=>{
     b.onclick = ()=>{
       try { localStorage.setItem('sortDir_'+b.dataset.sorttoggle, b.dataset.sortval); } catch(e){}
@@ -3444,6 +3493,35 @@ function renderProfile(main){
   }
 }
 
+// ---------- WEIGHT CONVERTER (Purchase + Sale forms) ----------
+// Converts an amount between weight units. Only kg <-> lbs for now; add
+// more units to KG_PER_UNIT (kilograms per 1 unit) to extend it.
+const KG_PER_UNIT = { kg: 1, lbs: 0.45359237 };
+function weightConverterHtml(p){
+  return `<div class="weight-conv" style="display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap;margin:0 0 12px;padding:8px 10px;border:1px dashed var(--line);border-radius:9px;">
+    <div><label>Converter: Amount</label><input type="number" id="${p}_conv_val" step="any" placeholder="0" style="width:120px;"></div>
+    <div><label>From</label><select id="${p}_conv_from"><option value="kg" selected>KG</option><option value="lbs">LBS</option></select></div>
+    <div><label>To</label><select id="${p}_conv_to"><option value="kg">KG</option><option value="lbs" selected>LBS</option></select></div>
+    <div><label>Result</label><input id="${p}_conv_out" readonly style="width:140px;"></div>
+  </div>`;
+}
+function wireWeightConverter(main, p){
+  const val = main.querySelector(`#${p}_conv_val`);
+  const from = main.querySelector(`#${p}_conv_from`);
+  const to = main.querySelector(`#${p}_conv_to`);
+  const out = main.querySelector(`#${p}_conv_out`);
+  if(!val || !from || !to || !out) return;
+  const recalc = ()=>{
+    const n = Number(val.value);
+    if(val.value===''||!isFinite(n)){ out.value=''; return; }
+    const r = n * KG_PER_UNIT[from.value] / KG_PER_UNIT[to.value];
+    out.value = Number(r.toFixed(3)).toLocaleString(undefined,{maximumFractionDigits:3});
+  };
+  [val, from, to].forEach(el=>el.addEventListener('input', recalc));
+  [from, to].forEach(el=>el.addEventListener('change', recalc));
+  recalc();
+}
+
 // ---------- DASHBOARD ----------
 function renderDashboard(main){
   const alerts = reminderAlerts();
@@ -3453,7 +3531,7 @@ function renderDashboard(main){
   main.innerHTML = `
     <section class="block">
       <h2>Reminders</h2>
-      <div class="alert-list">${alerts.length ? alerts.map(a=>`<div class="alert ${a.kind==='chequeCollect'?'cheque-cash':(a.overdue?'overdue':'')}" style="border-left:8px solid ${partyColor(a.party)};">${a.text}</div>`).join('') : '<div class="empty">No reminders right now</div>'}</div>
+      <div class="alert-list">${alerts.length ? alerts.map(a=>`<div class="alert ${a.overdue?'overdue':''}" style="border-left:8px solid ${partyColor(a.party)};${a.kind==='chequeCollect'?`background:linear-gradient(to right,#BAE6FD 0 20%,${a.overdue?'#FEF2F2':'#FFFBEB'} 20%);`:''}">${a.text}</div>`).join('') : '<div class="empty">No reminders right now</div>'}</div>
       <div class="recovery-grid" style="margin-top:16px;">${(()=>{ const sum = partyRecoverySummary(); return sum.length ? sum.map(v=>`
           <div class="recovery-box" style="border-left:6px solid ${partyColor(v.name)};">
             <div class="recovery-box-name">${v.name}</div>
@@ -3566,7 +3644,7 @@ function materialSectionHtml(ro){
       <h2>${editingStock?'Edit Material':'Add Material'}</h2>
       <div class="form-grid">
         <div><label>Yarn Type / Count</label><input id="mt_name" placeholder="e.g. 40s Cotton / Melange" value="${editingStock?editingStock.name:''}" ${editingStock?'disabled':''}></div>
-        <div><label>Unit</label><select id="mt_unit" ${editingStock?'disabled':''}><option value="bags" ${(!editingStock||editingStock.unit==='bags')?'selected':''}>Bags</option><option value="kg" ${editingStock&&editingStock.unit==='kg'?'selected':''}>KG</option></select></div>
+        <div><label>Unit</label><select id="mt_unit" ${editingStock?'disabled':''}><option value="bags" ${(!editingStock||editingStock.unit==='bags')?'selected':''}>Bags</option><option value="kg" ${editingStock&&editingStock.unit==='kg'?'selected':''}>KG</option><option value="lbs" ${editingStock&&editingStock.unit==='lbs'?'selected':''}>LBS</option></select></div>
         <div><label>Opening Quantity</label><input type="number" id="mt_oqty" value="${editingStock?editingStock.openingQty:''}" placeholder="0"></div>
         <div><label>Opening Rate (per unit)</label><input type="number" id="mt_orate" value="${editingStock?editingStock.openingRate:''}" placeholder="0"></div>
       </div>
@@ -3927,13 +4005,14 @@ function renderSales(main){
     ${ro? '' : `
     <section class="block">
       <h2>${editing ? 'Edit Sale Entry' : 'New Sale Entry'}</h2>
+      ${weightConverterHtml('s')}
       ${(!editing && state.settings.setupMode) ? `<div class="settings-note" style="margin-bottom:10px;">Historical Data Entry Mode is ON — this sale will be saved as <b>Historical</b>: no stock/oversell check, and it will <b>never</b> count toward Stock, Cash, Bank, or Profit (this is permanent, not just while the mode is on). It <b>does</b> count immediately and permanently toward the Party Ledger, Credit Recovery Due, and Dashboard reminders if it's Credit with a due date.</div>` : ''}
       <div class="form-grid">
         <div><label>Date</label><input type="date" id="s_date" value="${editing?editing.date:todayStr()}"></div>
         <div><label>Buyer / Party Name</label><input id="s_party" placeholder="e.g. Arif Traders" value="${editing?editing.party:''}"></div>
         <div><label>Yarn Type / Count</label><input id="s_item" placeholder="e.g. 40s Cotton / Melange" value="${editing?editing.item:''}"></div>
         <div><label>Quantity</label><input type="number" id="s_qty" value="${editing?editing.qty:''}"></div>
-        <div><label>Unit</label><select id="s_unit"><option value="bags" ${(!editing||editing.unit==='bags')?'selected':''}>Bags</option><option value="kg" ${editing&&editing.unit==='kg'?'selected':''}>KG</option></select></div>
+        <div><label>Unit</label><select id="s_unit"><option value="bags" ${(!editing||editing.unit==='bags')?'selected':''}>Bags</option><option value="kg" ${editing&&editing.unit==='kg'?'selected':''}>KG</option><option value="lbs" ${editing&&editing.unit==='lbs'?'selected':''}>LBS</option></select></div>
         <div id="s_batch_wrap" style="display:none;"><label>Purchase Batch (this sale's cost)</label><select id="s_batch" class="select-required"></select></div>
         <div><label>Rate per Unit</label><input type="number" id="s_rate" value="${editing?editing.rate:''}"></div>
         <div><label>Bill / Total Amount</label><input id="s_total_display" value="${editing?fmtPlain(Number(editing.qty)*Number(editing.rate)):''}" disabled></div>
@@ -4076,6 +4155,7 @@ function renderSales(main){
   s_unit.addEventListener('change', ()=>{ updateSaleBatches(); updateQtyHint(); });
   s_batch.addEventListener('change', updateQtyHint);
   syncSaleUnit(); updateSaleBatches(); updateQtyHint();
+  wireWeightConverter(main, 's');
   const s_rate = main.querySelector('#s_rate');
   const s_total_display = main.querySelector('#s_total_display');
   function updateSaleTotalDisplay(){
@@ -4131,7 +4211,7 @@ function renderSales(main){
     const body = {date, party, item, qty, unit, rate, type, account, dueDate: type==='credit'?due:null, creditDays: type==='credit'?creditDays:null, partnerId: partnerId||null, partnerPercent, sourcePurchaseId};
     try {
       if(editing){ await api('PATCH', '/api/sales/'+editing.id, body); editingSaleId = null; }
-      else { await api('POST', '/api/sales', body); }
+      else { await api('POST', '/api/sales', body); clearFormDraft(); }
       await refreshState();
       showToast(editing ? 'Sale updated' : 'Sale added');
     } catch(e){ await showAlert(e.message); }
@@ -4715,13 +4795,14 @@ function renderPurchases(main){
     ${ro? '' : `
     <section class="block">
       <h2>${editing?'Edit Purchase Entry':'New Purchase Entry'}</h2>
+      ${weightConverterHtml('p')}
       ${(!editing && state.settings.setupMode) ? `<div class="settings-note" style="margin-bottom:10px;">Historical Data Entry Mode is ON — this purchase will be saved as <b>Historical</b>: no unit-mismatch check, and it will <b>never</b> count toward Stock, Cash, Bank, or Profit (this is permanent, not just while the mode is on). It <b>does</b> count immediately and permanently toward the Supplier Ledger and Payable Due if it's Credit (set a Due Date on the Supplier's own record in Master Record for reminders).</div>` : ''}
       <div class="form-grid purchase-form-grid">
         <div><label>Date</label><input type="date" id="p_date" value="${editing?editing.date:todayStr()}"></div>
         <div><label>Supplier / Mill Name</label><input id="p_supplier" value="${editing?editing.supplier:''}"></div>
         <div><label>Yarn Type / Count</label><input id="p_item" placeholder="e.g. 30s Acrylic / Grey" value="${editing?editing.item:''}"></div>
         <div><label>Quantity</label><input type="number" id="p_qty" value="${editing?editing.qty:''}"></div>
-        <div><label>Unit</label><select id="p_unit"><option value="bags" ${(!editing||editing.unit==='bags')?'selected':''}>Bags</option><option value="kg" ${editing&&editing.unit==='kg'?'selected':''}>KG</option></select></div>
+        <div><label>Unit</label><select id="p_unit"><option value="bags" ${(!editing||editing.unit==='bags')?'selected':''}>Bags</option><option value="kg" ${editing&&editing.unit==='kg'?'selected':''}>KG</option><option value="lbs" ${editing&&editing.unit==='lbs'?'selected':''}>LBS</option></select></div>
         <div><label>Rate per Unit</label><input type="number" id="p_rate" value="${editing?editing.rate:''}"></div>
         <div>
           <div style="display:flex;gap:6px;margin-bottom:6px;">
@@ -4853,6 +4934,7 @@ function renderPurchases(main){
   const paSupplierInput = main.querySelector('#pa_supplier');
   if(paSupplierInput) attachCombo(paSupplierInput, supplierNames, paSupplierInput.closest('section'));
   attachCombo(main.querySelector('#p_item'), knownVarieties, form);
+  wireWeightConverter(main, 'p');
   const p_unit = main.querySelector('#p_unit');
   function syncPurchaseUnit(){
     // same reasoning as Sales: once the item name matches stock in exactly
@@ -4865,6 +4947,20 @@ function renderPurchases(main){
   }
   main.querySelector('#p_item').addEventListener('input', syncPurchaseUnit);
   syncPurchaseUnit();
+  // Keyboard: Enter on Unit opens the list; arrows pick; Enter again
+  // (or picking with the mouse) confirms and moves focus to Rate per Unit.
+  let unitListOpen = false;
+  const moveToRateAfterUnit = ()=>{ unitListOpen = false; main.querySelector('#p_rate').focus(); };
+  p_unit.addEventListener('keydown', e=>{
+    if(e.key!=='Enter') return;
+    e.preventDefault();
+    if(!unitListOpen){
+      unitListOpen = true;
+      if(typeof p_unit.showPicker==='function'){ try{ p_unit.showPicker(); }catch(_){ p_unit.focus(); } }
+    } else moveToRateAfterUnit();
+  });
+  p_unit.addEventListener('change', ()=>{ if(unitListOpen) moveToRateAfterUnit(); });
+  p_unit.addEventListener('blur', ()=>{ unitListOpen = false; });
   const p_qty = main.querySelector('#p_qty');
   const p_rate = main.querySelector('#p_rate');
   const p_total_display = main.querySelector('#p_total_display');
@@ -4943,7 +5039,7 @@ function renderPurchases(main){
     if(funding && !editing){ body.fundingTransferIds = funding.transferIds; body.fundingLoanIds = funding.loanIds; }
     try {
       if(editing){ await api('PATCH', '/api/purchases/'+editing.id, body); editingPurchaseId = null; }
-      else { await api('POST', '/api/purchases', body); }
+      else { await api('POST', '/api/purchases', body); clearFormDraft(); }
       await refreshState();
       showToast(editing ? 'Purchase updated' : 'Purchase added');
     } catch(e){ await showAlert(e.message); }
